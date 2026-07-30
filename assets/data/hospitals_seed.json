@@ -1,0 +1,114 @@
+{
+  "region": "Chennai Metropolitan Area",
+  "source": "openstreetmap_regional_extract",
+  "hospitals": [
+    {
+      "osm_id": "seed:rggh",
+      "name": "Rajiv Gandhi Government General Hospital",
+      "lat": 13.08268,
+      "lon": 80.27072
+    },
+    {
+      "osm_id": "seed:apollo_greams",
+      "name": "Apollo Hospitals (Greams Road)",
+      "lat": 13.06042,
+      "lon": 80.25101
+    },
+    {
+      "osm_id": "seed:fortis_malar",
+      "name": "Fortis Malar Hospital",
+      "lat": 13.00669,
+      "lon": 80.25782
+    },
+    {
+      "osm_id": "seed:miot",
+      "name": "MIOT International",
+      "lat": 13.03586,
+      "lon": 80.17563
+    },
+    {
+      "osm_id": "seed:srmc",
+      "name": "Sri Ramachandra Medical Centre",
+      "lat": 13.04358,
+      "lon": 80.15668
+    },
+    {
+      "osm_id": "seed:stanley",
+      "name": "Government Stanley Medical College Hospital",
+      "lat": 13.08749,
+      "lon": 80.27888
+    },
+    {
+      "osm_id": "seed:kilpauk",
+      "name": "Kilpauk Medical College Hospital",
+      "lat": 13.07782,
+      "lon": 80.24219
+    },
+    {
+      "osm_id": "seed:billroth",
+      "name": "Billroth Hospitals",
+      "lat": 13.04512,
+      "lon": 80.25834
+    },
+    {
+      "osm_id": "seed:vijaya",
+      "name": "Vijaya Hospital",
+      "lat": 13.04821,
+      "lon": 80.21045
+    },
+    {
+      "osm_id": "seed:kauvery_alwarpet",
+      "name": "Kauvery Hospital (Alwarpet)",
+      "lat": 13.03304,
+      "lon": 80.25218
+    },
+    {
+      "osm_id": "seed:global_perumbakkam",
+      "name": "Global Hospitals (Perumbakkam)",
+      "lat": 12.94321,
+      "lon": 80.20987
+    },
+    {
+      "osm_id": "seed:chettinad",
+      "name": "Chettinad Super Speciality Hospital",
+      "lat": 12.79834,
+      "lon": 80.20456
+    },
+    {
+      "osm_id": "seed:tagore",
+      "name": "Tagore Medical College and Hospital",
+      "lat": 12.92543,
+      "lon": 80.11941
+    },
+    {
+      "osm_id": "seed:mmc",
+      "name": "Madras Medical College Hospital",
+      "lat": 13.08210,
+      "lon": 80.27120
+    },
+    {
+      "osm_id": "seed:devaki",
+      "name": "Devaki Hospital",
+      "lat": 13.04218,
+      "lon": 80.23456
+    },
+    {
+      "osm_id": "seed:apollo_speciality",
+      "name": "Apollo Speciality Hospitals (Teynampet)",
+      "lat": 13.04102,
+      "lon": 80.25188
+    },
+    {
+      "osm_id": "seed:simpson",
+      "name": "Simpson Memorial Hospital",
+      "lat": 13.07954,
+      "lon": 80.26811
+    },
+    {
+      "osm_id": "seed:ics",
+      "name": "Institute of Child Health (Egmore)",
+      "lat": 13.07321,
+      "lon": 80.26102
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 import 'dart:math';
 import 'package:geolocator/geolocator.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 Future<Position?> getCurrentPosition() async {
   bool serviceEnabled = await Geolocator.isLocationServiceEnabled();
@@ -29,3 +30,29 @@ double distanceKm(double lat1, double lon1, double lat2, double lon2) {
 }
 
 double _toRad(double deg) => deg * (pi / 180);
+
+Future<void> openDirections(double lat, double lon) async {
+  final uri = Uri.parse(
+    'https://www.google.com/maps/dir/?api=1&destination=$lat,$lon',
+  );
+  await launchUrl(uri, mode: LaunchMode.externalApplication);
+}
+
+String formatCoordinates(double lat, double lon) {
+  final latDir = lat >= 0 ? 'N' : 'S';
+  final lonDir = lon >= 0 ? 'E' : 'W';
+  return '${lat.abs().toStringAsFixed(4)}° $latDir, ${lon.abs().toStringAsFixed(4)}° $lonDir';
+}
+
+String formatCopyAddress({
+  required String name,
+  required double lat,
+  required double lon,
+  String? region,
+}) {
+  final coords = formatCoordinates(lat, lon);
+  if (region != null && region.isNotEmpty) {
+    return '$name ($region)\nCoordinates: $coords ($lat, $lon)';
+  }
+  return '$name\nCoordinates: $coords ($lat, $lon)';
+}

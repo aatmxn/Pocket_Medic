@@ -17,12 +17,24 @@ class DatabaseHelper {
     String path = join(await getDatabasesPath(), 'pocket_medic.db');
     return await openDatabase(
       path,
-      version: 1,
+      version: 2,
       onCreate: _onCreate,
+      onUpgrade: _onUpgrade,
     );
   }
 
   Future<void> _onCreate(Database db, int version) async {
+    await _createSymptomLogTable(db);
+    await _createHospitalTables(db);
+  }
+
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 2) {
+      await _createHospitalTables(db);
+    }
+  }
+
+  Future<void> _createSymptomLogTable(Database db) async {
     await db.execute('''
       CREATE TABLE symptom_log (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,6 +44,30 @@ class DatabaseHelper {
         summary TEXT NOT NULL
       )
     ''');
+  }
+
+  Future<void> _createHospitalTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE hospitals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        osm_id TEXT UNIQUE,
+        name TEXT NOT NULL,
+        lat REAL NOT NULL,
+        lon REAL NOT NULL,
+        region TEXT,
+        source TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE app_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+    await db.execute(
+      'CREATE INDEX idx_hospitals_lat_lon ON hospitals(lat, lon)',
+    );
   }
 
   Future<int> insertLog({

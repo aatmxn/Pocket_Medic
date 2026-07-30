@@ -1,8 +1,13 @@
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'integration/triage_service.dart';
+import 'models/hospital.dart';
+import 'services/hospital_service.dart';
+import 'services/location_service.dart';
 import 'storage/database_helper.dart';
+import 'storage/hospital_repository.dart';
 
 void main() {
   runApp(const PocketMedicApp());
@@ -1019,8 +1024,13 @@ class EmergencyScreen extends StatelessWidget {
           _emergencyTile(
             context,
             icon: Icons.local_hospital_outlined,
-            title: 'Nearest Hospital (Stub)',
-            subtitle: 'Uses offline cached map in final version',
+            title: 'Nearest Hospital',
+            subtitle: 'Offline regional data + online cache when connected',
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute(builder: (_) => const HospitalLocatorScreen()),
+              );
+            },
           ),
           _emergencyTile(
             context,
@@ -1038,6 +1048,7 @@ class EmergencyScreen extends StatelessWidget {
     required IconData icon,
     required String title,
     required String subtitle,
+    VoidCallback? onTap,
   }) {
     return Card(
       elevation: 0,
@@ -1045,81 +1056,805 @@ class EmergencyScreen extends StatelessWidget {
         leading: Icon(icon, color: const Color(0xFFB91C1C)),
         title: Text(title, style: const TextStyle(fontWeight: FontWeight.w800)),
         subtitle: Text(subtitle),
-        onTap: () {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('$title tapped (UI stub).')),
-          );
-        },
+        onTap: onTap ??
+            () {
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(content: Text('$title tapped (UI stub).')),
+              );
+            },
       ),
     );
   }
 }
 
-class HospitalLocatorScreen extends StatelessWidget {
+class HospitalLocatorScreen extends StatefulWidget {
   const HospitalLocatorScreen({super.key});
+
+  @override
+  State<HospitalLocatorScreen> createState() => _HospitalLocatorScreenState();
+}
+
+class _HospitalLocatorScreenState extends State<HospitalLocatorScreen> {
+  List<Hospital> _hospitals = [];
+  bool _loading = true;
+  bool _syncing = false;
+  bool _isOnline = false;
+  String? _error;
+  String? _region;
+  HospitalDataMode _dataMode = HospitalDataMode.bundledOnly;
+  double _radiusKm = 10.0;
+  String _sourceFilter = 'all';
+  String _searchQuery = '';
+  final TextEditingController _searchController = TextEditingController();
+  Map<String, int> _dbStats = {'total': 0, 'bundled': 0, 'online': 0};
+
+  @override
+  void initState() {
+    super.initState();
+    _initAndLoad();
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _initAndLoad() async {
+    final online = await checkOnlineConnectivity();
+    if (mounted) {
+      setState(() {
+        _isOnline = online;
+      });
+    }
+    await _loadNearbyHospitals();
+    await _loadDbStats();
+  }
+
+  Future<void> _loadDbStats() async {
+    final stats = await HospitalRepository.instance.getHospitalStats();
+    if (mounted) {
+      setState(() {
+        _dbStats = stats;
+      });
+    }
+  }
+
+  Future<void> _loadNearbyHospitals({bool tryOnline = false}) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    final pos = await getCurrentPosition();
+    if (!mounted) return;
+    if (pos == null) {
+      setState(() {
+        _loading = false;
+        _error = 'Location unavailable. Enable GPS and grant permission.';
+      });
+      return;
+    }
+
+    if (_searchQuery.trim().isNotEmpty) {
+      final results = await HospitalRepository.instance.searchLocalByName(
+        query: _searchQuery.trim(),
+        userLat: pos.latitude,
+        userLon: pos.longitude,
+      );
+      if (!mounted) return;
+      setState(() {
+        _hospitals = results;
+        _loading = false;
+        if (results.isEmpty) {
+          _error = 'No hospitals matching "$_searchQuery" in local SQLite DB.';
+        }
+      });
+      return;
+    }
+
+    final result = await lookupNearbyHospitals(
+      lat: pos.latitude,
+      lon: pos.longitude,
+      radiusKm: _radiusKm,
+      sourceFilter: _sourceFilter,
+      tryOnlineRefresh: tryOnline,
+      onPartialResult: (partial) {
+        if (!mounted || partial.hospitals.isEmpty) return;
+        setState(() {
+          _hospitals = partial.hospitals;
+          _region = partial.region;
+          _dataMode = partial.mode;
+          _loading = false;
+          _error = null;
+        });
+      },
+    );
+
+    if (!mounted) return;
+    setState(() {
+      _hospitals = result.hospitals;
+      _region = result.region;
+      _dataMode = result.mode;
+      _loading = false;
+      if (result.hospitals.isEmpty) {
+        _error =
+            'No hospitals found within ${_radiusKm.toInt()} km in local SQLite DB. Connect online once to download area hospitals.';
+      }
+    });
+    await _loadDbStats();
+  }
+
+  Future<void> _downloadAreaNow() async {
+    if (!_isOnline) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Cannot download while offline. Please connect to the internet.'),
+        ),
+      );
+      return;
+    }
+    setState(() => _syncing = true);
+    final pos = await getCurrentPosition();
+    if (pos == null || !mounted) {
+      setState(() => _syncing = false);
+      return;
+    }
+    try {
+      final count = await downloadAreaHospitals(
+        lat: pos.latitude,
+        lon: pos.longitude,
+        radiusM: (_radiusKm * 1000).toInt().clamp(10000, 50000),
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            'Downloaded $count hospitals for this area and saved to local SQLite DB!',
+          ),
+          backgroundColor: const Color(0xFF0F766E),
+        ),
+      );
+      await _loadNearbyHospitals();
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Download failed: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  String _dataModeLabel() {
+    switch (_dataMode) {
+      case HospitalDataMode.onlineRefresh:
+        return 'Updated online — saved to local SQLite DB (fetched-at timestamp)';
+      case HospitalDataMode.localCache:
+        return 'Offline cache — querying local DB within ${_radiusKm.toInt()} km';
+      case HospitalDataMode.bundledOnly:
+        return 'Regional OSM extract — bundled offline searchable DB';
+    }
+  }
+
+  IconData _dataModeIcon() {
+    switch (_dataMode) {
+      case HospitalDataMode.onlineRefresh:
+        return Icons.cloud_done_outlined;
+      case HospitalDataMode.localCache:
+        return Icons.offline_pin_outlined;
+      case HospitalDataMode.bundledOnly:
+        return Icons.map_outlined;
+    }
+  }
+
+  String _formatEta(double distanceKm) {
+    final minutes = (distanceKm / 30 * 60).ceil();
+    return minutes < 1 ? '< 1 min' : '$minutes min';
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Offline Hospital Locator')),
-      body: ListView(
-        padding: const EdgeInsets.all(16),
-        children: [
-          Card(
-            elevation: 0,
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: const [
-                  Text('UI Stub for Round 1',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.w900)),
-                  SizedBox(height: 8),
-                  Text(
-                    'This screen will use cached hospital data and location on-device in the full build.',
-                  ),
-                ],
-              ),
-            ),
+      appBar: AppBar(
+        title: const Text('Hospital Locator (Offline-First)'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.refresh),
+            tooltip: 'Refresh Local Query',
+            onPressed: _loading ? null : () => _loadNearbyHospitals(tryOnline: _isOnline),
           ),
-          const SizedBox(height: 10),
-          ...const [
-            _HospitalCard(name: 'City Civil Hospital', distance: '2.1 km', eta: '8 min'),
-            _HospitalCard(name: 'General Trauma Center', distance: '4.5 km', eta: '14 min'),
-            _HospitalCard(name: 'Community Health Clinic', distance: '6.2 km', eta: '20 min'),
-          ],
         ],
       ),
+      body: RefreshIndicator(
+        onRefresh: () => _loadNearbyHospitals(tryOnline: _isOnline),
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          physics: const AlwaysScrollableScrollPhysics(),
+          children: [
+            _buildArchitectureHeader(),
+            const SizedBox(height: 12),
+            _buildSearchAndFilterSection(),
+            const SizedBox(height: 16),
+            if (_loading)
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 24),
+                child: Center(child: CircularProgressIndicator()),
+              )
+            else if (_error != null)
+              Card(
+                elevation: 0,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _error!,
+                        style: const TextStyle(
+                          color: Color(0xFFB91C1C),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          TextButton.icon(
+                            onPressed: () => _loadNearbyHospitals(),
+                            icon: const Icon(Icons.refresh),
+                            label: const Text('Retry Query'),
+                          ),
+                          if (_isOnline) ...[
+                            const SizedBox(width: 8),
+                            FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: const Color(0xFF0F766E),
+                              ),
+                              onPressed: _syncing ? null : _downloadAreaNow,
+                              icon: const Icon(Icons.download),
+                              label: const Text('Download While Online'),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            else ...[
+              Card(
+                elevation: 0,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (_region != null) ...[
+                        Row(
+                          children: [
+                            const Icon(Icons.location_on, size: 18, color: Color(0xFF0F766E)),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                _region!,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 16,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                      ],
+                      Text(
+                        'Found ${_hospitals.length} hospitals within ${_radiusKm.toInt()} km of current GPS, sorted by distance.',
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Icon(
+                            _dataModeIcon(),
+                            size: 18,
+                            color: const Color(0xFF0F766E),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              _dataModeLabel(),
+                              style: const TextStyle(
+                                fontSize: 13,
+                                color: Color(0xFF475569),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              ..._hospitals.map(
+                (hospital) => _HospitalCard(
+                  hospital: hospital,
+                  distance: '${hospital.distanceKm.toStringAsFixed(1)} km',
+                  eta: _formatEta(hospital.distanceKm),
+                  isOnline: _isOnline,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildArchitectureHeader() {
+    return Card(
+      elevation: 0,
+      color: const Color(0xFFF0FDFA),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: const BorderSide(color: Color(0xFFCCFBF1), width: 1.5),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  _isOnline ? Icons.wifi : Icons.wifi_off,
+                  color: _isOnline ? const Color(0xFF0F766E) : const Color(0xFFB45309),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _isOnline ? 'ONLINE • HYBRID READY' : 'OFFLINE MODE ACTIVE',
+                    style: TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 14,
+                      color: _isOnline ? const Color(0xFF0F766E) : const Color(0xFFB45309),
+                    ),
+                  ),
+                ),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF0F766E).withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    '${_dbStats['total']} in DB',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: Color(0xFF0F766E),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'SQLite local DB contains bundled Regional OSM Extract + downloaded online cache. Works 100% offline; stale if you travel.',
+              style: TextStyle(
+                fontSize: 13,
+                color: Color(0xFF0F172A),
+                height: 1.3,
+              ),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Bundled: ${_dbStats['bundled']} • Cached: ${_dbStats['online']}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF475569),
+                    ),
+                  ),
+                ),
+                if (_isOnline)
+                  SizedBox(
+                    height: 36,
+                    child: FilledButton.icon(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: const Color(0xFF0F766E),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                      ),
+                      onPressed: _syncing ? null : _downloadAreaNow,
+                      icon: _syncing
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.download, size: 16),
+                      label: Text(
+                        _syncing ? 'Downloading...' : 'Download Area Online',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchAndFilterSection() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        TextField(
+          controller: _searchController,
+          decoration: InputDecoration(
+            hintText: 'Search local DB by hospital name...',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: _searchController.text.isNotEmpty
+                ? IconButton(
+                    icon: const Icon(Icons.clear),
+                    onPressed: () {
+                      _searchController.clear();
+                      setState(() => _searchQuery = '');
+                      _loadNearbyHospitals();
+                    },
+                  )
+                : null,
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(12)),
+            contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          ),
+          onChanged: (val) {
+            setState(() => _searchQuery = val);
+            _loadNearbyHospitals();
+          },
+        ),
+        const SizedBox(height: 10),
+        const Text(
+          'Query radius (within X km of GPS)',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 6),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              _radiusChip(5.0, '5 km'),
+              const SizedBox(width: 8),
+              _radiusChip(10.0, '10 km'),
+              const SizedBox(width: 8),
+              _radiusChip(25.0, '25 km'),
+              const SizedBox(width: 8),
+              _radiusChip(50.0, '50 km'),
+            ],
+          ),
+        ),
+        const SizedBox(height: 10),
+        const Text(
+          'Data source filter',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 6),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              _sourceChip('all', 'All Sources'),
+              const SizedBox(width: 8),
+              _sourceChip('bundled', 'Regional OSM Extract'),
+              const SizedBox(width: 8),
+              _sourceChip('online', 'Downloaded Online'),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _radiusChip(double value, String label) {
+    final selected = _radiusKm == value;
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      selectedColor: const Color(0xFF99F6E4),
+      onSelected: (_) {
+        setState(() => _radiusKm = value);
+        _loadNearbyHospitals();
+      },
+    );
+  }
+
+  Widget _sourceChip(String value, String label) {
+    final selected = _sourceFilter == value;
+    return ChoiceChip(
+      label: Text(label),
+      selected: selected,
+      selectedColor: const Color(0xFF99F6E4),
+      onSelected: (_) {
+        setState(() => _sourceFilter = value);
+        _loadNearbyHospitals();
+      },
     );
   }
 }
 
 class _HospitalCard extends StatelessWidget {
-  final String name;
+  final Hospital hospital;
   final String distance;
   final String eta;
+  final bool isOnline;
 
   const _HospitalCard({
-    required this.name,
+    required this.hospital,
     required this.distance,
     required this.eta,
+    required this.isOnline,
   });
+
+  void _copyAddressAndCoords(BuildContext context) {
+    final text = formatCopyAddress(
+      name: hospital.name,
+      lat: hospital.lat,
+      lon: hospital.lon,
+      region: hospital.region,
+    );
+    Clipboard.setData(ClipboardData(text: text));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Address & GPS coordinates copied for offline routing!'),
+        backgroundColor: Color(0xFF0F766E),
+      ),
+    );
+  }
+
+  void _showOfflineRouteSheet(BuildContext context) {
+    showModalBottomSheet<void>(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.navigation_outlined, color: Color(0xFF0F766E)),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Offline Route & Coordinates',
+                    style: TextStyle(
+                      fontSize: 18,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  icon: const Icon(Icons.close),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            Text(
+              hospital.name,
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            if (hospital.region != null) ...[
+              const SizedBox(height: 4),
+              Text(
+                hospital.region!,
+                style: const TextStyle(color: Color(0xFF475569)),
+              ),
+            ],
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF1F5F9),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE2E8F0)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'GPS Coordinates:',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    formatCoordinates(hospital.lat, hospital.lon),
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w800,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Source: ${hospital.sourceLabel} • ${hospital.staleStatus}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF475569),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            const Text(
+              'Practical offline routing: use "Copy Address & GPS" to navigate with offline maps or share location without needing Google Maps.',
+              style: TextStyle(fontSize: 13, color: Color(0xFF334155)),
+            ),
+            const SizedBox(height: 16),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                style: FilledButton.styleFrom(
+                  backgroundColor: const Color(0xFF0F766E),
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  _copyAddressAndCoords(context);
+                },
+                icon: const Icon(Icons.copy),
+                label: const Text('Copy Address & Coordinates'),
+              ),
+            ),
+            if (isOnline) ...[
+              const SizedBox(height: 8),
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () {
+                    Navigator.pop(ctx);
+                    openDirections(hospital.lat, hospital.lon);
+                  },
+                  icon: const Icon(Icons.map_outlined),
+                  label: const Text('Open in Google Maps (Online Deep-Link)'),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return Card(
       elevation: 0,
-      child: ListTile(
-        leading: const Icon(Icons.local_hospital, color: Color(0xFF0F766E)),
-        title: Text(name, style: const TextStyle(fontWeight: FontWeight.w800)),
-        subtitle: Text('Distance: $distance • ETA: $eta'),
-        trailing: TextButton(
-          onPressed: () {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('Directions are mocked in this demo.')),
-            );
-          },
-          child: const Text('Route'),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.local_hospital, color: Color(0xFF0F766E)),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        hospital.name,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 16,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        'Distance: $distance • ETA: $eta',
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: Color(0xFF334155),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Icon(
+                  hospital.isOnlineCached ? Icons.cloud_done : Icons.map,
+                  size: 14,
+                  color: const Color(0xFF475569),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '${hospital.sourceLabel} • ${hospital.staleStatus}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: Color(0xFF475569),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Coordinates: ${formatCoordinates(hospital.lat, hospital.lon)}',
+              style: const TextStyle(
+                fontSize: 12,
+                color: Color(0xFF64748B),
+                fontFamily: 'monospace',
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                      side: const BorderSide(color: Color(0xFFCBD5E1)),
+                    ),
+                    onPressed: () => _copyAddressAndCoords(context),
+                    icon: const Icon(Icons.copy, size: 16, color: Color(0xFF0F766E)),
+                    label: const Text(
+                      'Copy GPS',
+                      style: TextStyle(fontSize: 13, color: Color(0xFF0F766E)),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF0F766E),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    ),
+                    onPressed: () => _showOfflineRouteSheet(context),
+                    icon: const Icon(Icons.navigation_outlined, size: 16),
+                    label: const Text(
+                      'Route Offline',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                  ),
+                ),
+                if (isOnline) ...[
+                  const SizedBox(width: 8),
+                  IconButton(
+                    tooltip: 'Google Maps (Online Deep-Link)',
+                    style: IconButton.styleFrom(
+                      backgroundColor: const Color(0xFFE2E8F0),
+                    ),
+                    onPressed: () => openDirections(hospital.lat, hospital.lon),
+                    icon: const Icon(Icons.open_in_new, size: 18, color: Color(0xFF0F172A)),
+                  ),
+                ],
+              ],
+            ),
+          ],
         ),
       ),
     );
