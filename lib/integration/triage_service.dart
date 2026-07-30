@@ -3,29 +3,20 @@ import 'dart:io';
 import 'package:http/http.dart' as http;
 import '../models/triage_result.dart';
 
-// This is the swappable part: mockInference (no network) vs realInference
-// (calls A's FastAPI+Ollama server). Swap which one gets passed to
-// runTriage — nothing else in this file needs to change either way.
+// ─────────────────────────────────────────────────────────────────────────────
+// 🔧 CONFIGURATION — change this to your machine's LAN IP before building APK.
+//    Your phone and laptop must be on the same Wi-Fi network.
+//    Run `ipconfig` (Windows) or `ifconfig` (Mac/Linux) to find your LAN IP.
+//    Example: 'http://192.168.1.42:8000'
+// ─────────────────────────────────────────────────────────────────────────────
+const String kBackendBaseUrl = 'http://10.181.244.125:8000';
+
 typedef InferenceFunction = Future<String> Function({
   String? text,
   String? imagePath,
 });
 
-Future<String> mockInference({String? text, String? imagePath}) async {
-  await Future.delayed(const Duration(seconds: 1));
-  return '''
-  {
-    "severity": "mild",
-    "likely_issue": "Minor cut",
-    "immediate_steps": ["Clean with water", "Apply pressure", "Cover with bandage"],
-    "seek_help": false,
-    "disclaimer": "This is not medical advice. Seek professional care if unsure."
-  }
-  ''';
-}
-
-// Replace <LAPTOP_IP> with A's laptop's actual LAN IP (e.g. 192.168.1.42).
-// Phone and laptop must be on the same wifi network.
+/// Calls the local Python FastAPI + Ollama AI backend.
 Future<String> realInference({String? text, String? imagePath}) async {
   String? imageB64;
   if (imagePath != null) {
@@ -34,59 +25,59 @@ Future<String> realInference({String? text, String? imagePath}) async {
   }
 
   final response = await http.post(
-    Uri.parse('http://10.181.244.125:8000/api/analyze'),
+    Uri.parse('$kBackendBaseUrl/api/analyze'),
     headers: {'Content-Type': 'application/json'},
     body: jsonEncode({
       'text_prompt': text ?? '',
-      'image_b64': imageB64,
+      'images_b64': imageB64 != null ? [imageB64] : null,
     }),
+  ).timeout(
+    const Duration(seconds: 60),
+    onTimeout: () => throw Exception('Backend timed out — is the server running?'),
   );
 
   if (response.statusCode != 200) {
-    throw Exception('Inference server returned ${response.statusCode}');
+    throw Exception('Backend returned HTTP ${response.statusCode}');
   }
 
-  return response.body; // raw JSON string — parseWithFallback handles the rest
+  return response.body;
 }
 
 Future<TriageResult> runTriage({
   String? text,
   String? imagePath,
-  InferenceFunction inference = mockInference, // swap to realInference when ready
+  InferenceFunction inference = realInference,
 }) async {
   final rawOutput = await inference(text: text, imagePath: imagePath);
   return parseWithFallback(rawOutput);
 }
 
 TriageResult parseWithFallback(String raw) {
-  // 1. Try direct parse
+  // 1. Try direct JSON parse
   try {
     final jsonMap = jsonDecode(raw) as Map<String, dynamic>;
     return _safeFromJson(jsonMap);
   } catch (_) {
-    // 2. Try extracting a {...} block from messy/prose-wrapped output
+    // 2. Extract a {...} block from prose-wrapped output
     final match = RegExp(r'\{[\s\S]*\}').firstMatch(raw);
     if (match != null) {
       try {
         final jsonMap = jsonDecode(match.group(0)!) as Map<String, dynamic>;
         return _safeFromJson(jsonMap);
-      } catch (_) {
-        // fall through to default
-      }
+      } catch (_) {}
     }
   }
 
-  // 3. Safe default — never let the app crash or show nothing
+  // 3. Safe fallback — never crash
   return TriageResult(
     severity: 'emergency',
-    likelyIssue: 'Unable to parse response',
-    immediateSteps: ['Unable to parse response — seek professional care immediately.'],
+    likelyIssue: 'Unable to parse AI response',
+    immediateSteps: ['Could not interpret AI output — seek professional care immediately.'],
     seekHelp: true,
     disclaimer: 'This is not medical advice. Seek professional care if unsure.',
   );
 }
 
-// Fills in safe defaults for any missing individual fields instead of crashing
 TriageResult _safeFromJson(Map<String, dynamic> json) {
   return TriageResult(
     severity: json['severity'] as String? ?? 'emergency',
@@ -98,4 +89,4 @@ TriageResult _safeFromJson(Map<String, dynamic> json) {
     disclaimer: json['disclaimer'] as String? ??
         'This is not medical advice. Seek professional care if unsure.',
   );
-}
+}
